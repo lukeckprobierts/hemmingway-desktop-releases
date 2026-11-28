@@ -34,13 +34,20 @@ Set-Location $work
 npm install --no-save --no-audit --no-fund playwright-core@1.64.0
 if ($LASTEXITCODE -ne 0) { throw 'The WebView2 CDP test dependency could not be installed' }
 Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'verification/windows-ui.cjs') (Join-Path $work 'windows-ui.cjs')
-$app = Start-Process $exe -PassThru
+# The elevated GitHub Windows host requires WebView2's per-executable machine policy.
+$debugPolicy = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+New-Item -Path $debugPolicy -Force | Out-Null
+if ((Get-Item $debugPolicy).GetValueNames() -contains 'hemmingway.exe') { throw 'A debugging policy already exists for this app' }
+New-ItemProperty -Path $debugPolicy -Name 'hemmingway.exe' -Value $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -PropertyType String | Out-Null
+$app = $null
 try {
+  $app = Start-Process $exe -PassThru
   node (Join-Path $work 'windows-ui.cjs')
   if ($LASTEXITCODE -ne 0) { throw 'The installed WebView2 interface checks failed' }
   $webviews = Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'"
   if (!$webviews) { throw 'No real WebView2 process was present' }
   Write-Host "Native Windows $([System.Environment]::OSVersion.VersionString) x64, installed 0.2.37 and WebView2 UI verified"
 } finally {
+  Remove-ItemProperty -Path $debugPolicy -Name 'hemmingway.exe' -ErrorAction SilentlyContinue
   Get-Process hemmingway -ErrorAction SilentlyContinue | Stop-Process -Force
 }
