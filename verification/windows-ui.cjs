@@ -4,7 +4,7 @@ const path = require("node:path");
 const { chromium } = require("playwright-core");
 
 const endpoint = process.env.WEBVIEW_CDP || "http://127.0.0.1:9222";
-const version = "0.2.37";
+const version = "0.2.38";
 const checks = [];
 function checked(name) { checks.push(name); console.log("UI PASS " + name); }
 const title = `Windows native acceptance ${Date.now()}`;
@@ -24,9 +24,25 @@ async function installFixture(page) {
     function wrap(api) {
       if (!api?.core?.invoke) return api;
       const nativeInvoke = api.core.invoke;
+      const update = window.__acceptanceUpdate = {
+        actualChecks: 0,
+        simulatedChecks: 0,
+        simulatedRestarts: 0,
+        fixture: null,
+      };
       let model = "hemmingway-1.5";
       return {
         ...api,
+        event: {
+          ...api.event,
+          listen(name, listener, options) {
+            if (name !== "update") return api.event.listen(name, listener, options);
+            update.emit = view => listener({ event: name, payload: view });
+            return api.event.listen(name, event => {
+              if (!update.fixture) listener(event);
+            }, options);
+          },
+        },
         core: {
           ...api.core,
           async invoke(command, args, options) {
@@ -41,6 +57,21 @@ async function installFixture(page) {
             if (command === "status_notice") return null;
             if (command === "models") return { ids: ["hemmingway-1.5", "hemmingway-1"], pick: model };
             if (command === "set_model") { model = args.id; return model; }
+            if (command === "check_for_updates") {
+              if (update.fixture) {
+                update.simulatedChecks++;
+                return new Promise(resolve => { update.complete = resolve; });
+              }
+              update.actualChecks++;
+              const result = await nativeInvoke(command, args, options);
+              update.actualResult = result;
+              return result;
+            }
+            if (update.fixture && command === "update_state") return update.fixture;
+            if (update.fixture && command === "restart_to_update") {
+              update.simulatedRestarts++;
+              throw new Error("Hemmingway is still working. Restart when it is done.");
+            }
             const result = await nativeInvoke(command, args, options);
             if (command === "save_generated_document") window.__acceptanceSavedFile = result;
             return result;
@@ -60,6 +91,96 @@ async function installFixture(page) {
     }
   });
   await page.reload({ waitUntil: "domcontentloaded" });
+}
+
+async function verifyUpdates(page, screenshotDir) {
+  const checkButton = page.locator("#s-check-updates");
+  const settingsStatus = page.locator("#s-update-status");
+  const banner = page.locator("#update-banner");
+  const bannerTitle = page.locator("#update-banner-title");
+  const restart = page.locator("#update-banner-action");
+  const input = page.locator("#input");
+  const hiddenRail = page.locator("#unfold");
+  const visibleRail = page.locator("#fold");
+  const see = async (locator, text, message) => {
+    await locator.waitFor({ state: "visible" });
+    await until(async () => text.test(await locator.innerText()), message);
+  };
+
+  if (!(await hiddenRail.isVisible())) await visibleRail.click();
+  await hiddenRail.waitFor();
+  await page.keyboard.press("Control+,");
+  await page.locator("#sheet").waitFor({ state: "visible" });
+  if (!(await checkButton.isVisible())) {
+    await page.locator("#s-nav").getByRole("button", { name: "General", exact: true }).click();
+  }
+  await checkButton.click();
+  const nativeResult = await until(() => page.evaluate(() => window.__acceptanceUpdate.actualResult),
+    "Manual check did not return from the real Windows updater.", 60000);
+  assert.equal(await page.evaluate(() => window.__acceptanceUpdate.actualChecks), 1);
+  assert.equal(nativeResult.state, "current", JSON.stringify(nativeResult));
+  await see(settingsStatus, /up to date/i, "The app did not show that the manual check found no update.");
+  await page.keyboard.press("Escape");
+  await page.locator("#sheet").waitFor({ state: "hidden" });
+  checked("manual Check for updates reached the native Windows updater and reported current");
+
+  await page.evaluate(() => {
+    const update = window.__acceptanceUpdate;
+    update.fixture = { state: "current", version: "", message: "" };
+  });
+  await hiddenRail.click();
+  await page.locator("#profile").click();
+  await page.locator("#menu").getByText("Check for updates", { exact: true }).click();
+  await until(() => page.evaluate(() => window.__acceptanceUpdate.simulatedChecks === 1),
+    "The account-menu updater did not start.");
+
+  const paint = async (state, version = "", message = "", complete = false) => {
+    await page.evaluate(({ state, version, message, complete }) => {
+      const update = window.__acceptanceUpdate;
+      update.fixture = { state, version, message };
+      update.emit(update.fixture);
+      if (complete) update.complete(update.fixture);
+    }, { state, version, message, complete });
+  };
+
+  if (!(await hiddenRail.isVisible())) await visibleRail.click();
+  await hiddenRail.waitFor();
+  await paint("checking");
+  await see(bannerTitle, /checking/i, "Checking status not visible outside the collapsed sidebar.");
+  await paint("downloading", "99.0.0");
+  await see(bannerTitle, /downloading/i, "Download status not visible outside the collapsed sidebar.");
+  await paint("error", "", "Could not check for updates. Try again.", true);
+  await see(banner, /could(?: not|n[’']t) check/i, "Check failure did not show an explanation.");
+  await banner.getByRole("button", { name: "Try again" }).click();
+  await until(() => page.evaluate(() => window.__acceptanceUpdate.simulatedChecks === 2),
+    "Retry did not start a new manual check.");
+
+  const width = await page.evaluate(() => innerWidth);
+  const height = await page.evaluate(() => innerHeight);
+  await page.setViewportSize({ width: 640, height: 480 });
+  await paint("ready", "99.0.0", "", true);
+  await see(banner, /99\.0\.0/, "The ready banner did not identify the downloaded version.");
+  assert.match(await restart.innerText(), /restart/i);
+  assert.ok(await restart.isEnabled());
+  const bounds = await banner.boundingBox();
+  assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 640, "Update banner must fit the narrow window with the sidebar collapsed");
+  const bannerScreenshot = await page.screenshot({ path: path.join(screenshotDir, "update-ready-collapsed-sidebar.png") });
+  assert.ok(bannerScreenshot.length < 500000, "Acceptance screenshot unexpectedly large");
+  console.log("UPDATE_BANNER_PNG " + bannerScreenshot.toString("base64"));
+
+  const draft = "Save the last change before restarting.";
+  await input.evaluate((element, value) => { element.value = value; }, draft);
+  await restart.click();
+  await until(() => page.evaluate(() => window.__acceptanceUpdate.simulatedRestarts === 1),
+    "Restart did not issue the guarded native command.");
+  await page.getByText(/still working/i).filter({ visible: true }).first().waitFor();
+  await page.locator("#update-banner[data-state=ready]").waitFor({ state: "visible" });
+  await until(() => restart.isEnabled(), "Busy refusal should leave the ready update actionable");
+  assert.equal(await input.inputValue(), draft);
+  assert.equal(await page.evaluate(() => Drafts.get(draftKey())), draft,
+    "Restart must synchronously persist unsent text before calling the native command");
+  await page.setViewportSize({ width, height });
+  checked("WebView2 update progress, retryable error, collapsed-sidebar ready banner and busy draft recovery (synthetic update states)");
 }
 
 async function run(browser) {
@@ -146,6 +267,8 @@ async function run(browser) {
   checked("Windows keyboard shortcuts and Settings dismissal");
   await page.screenshot({ path: path.join(screenshotDir, "writing-home.png") });
 
+  await verifyUpdates(page, screenshotDir);
+
   await page.evaluate(documentTitle => {
     S.turns = [{
       asked: "Draft a report.", said: "The Windows acceptance paragraph can be annotated.",
@@ -185,7 +308,7 @@ async function run(browser) {
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({
     result: "PASS", version, checks,
-    limits: "Synthetic document, reply and model catalogue. No account sign-in or live model request.",
+    limits: "Synthetic document, reply, model catalogue and update UI states besides the real manual current-version check. No account sign-in, live model request or simulated-version installation.",
   }));
 }
 

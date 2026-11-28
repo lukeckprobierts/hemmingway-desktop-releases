@@ -1,6 +1,11 @@
-name: Verify published Windows installer
+name: Verify Windows release candidate
 on:
   workflow_dispatch:
+    inputs:
+      upgrade:
+        description: Test signed 0.2.37 to 0.2.38 migration first
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -9,6 +14,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Install and test published 0.2.37
+      - name: Install and test published 0.2.38
+        env:
+          HEMMINGWAY_TEST_UPGRADE: ${{ inputs.upgrade }}
         shell: pwsh
         run: ./verification/windows.ps1
