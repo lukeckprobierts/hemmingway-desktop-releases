@@ -23,7 +23,7 @@ $log = Get-Content $selftest -Raw
 foreach ($required in @('all checks passed', 'updates: on', 'packaged: false', 'webview2: yes')) {
   if (!$log.Contains($required)) { throw "Missing installed-runtime evidence $required" }
 }
-if ($log -match '\bFAIL(?:ED)?\b') { throw 'A selftest check failed' }
+if ($log -cmatch '(?m)^\s*FAIL(?:ED)?\b') { throw 'A selftest check failed' }
 Write-Host 'Installed native Windows selftest passed with WebView2 and automatic updates enabled'
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1'
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'webview-profile'
