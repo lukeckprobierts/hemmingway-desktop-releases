@@ -1,0 +1,14 @@
+name: Verify published Windows installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install and test published 0.2.37
+        shell: pwsh
+        run: ./verification/windows.ps1

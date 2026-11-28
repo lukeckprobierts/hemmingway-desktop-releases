@@ -1,0 +1,196 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { chromium } = require("playwright-core");
+
+const endpoint = process.env.WEBVIEW_CDP || "http://127.0.0.1:9222";
+const version = "0.2.37";
+const checks = [];
+const title = `Windows native acceptance ${Date.now()}`;
+
+async function until(probe, message, timeout = 30000) {
+  const deadline = Date.now() + timeout;
+  do {
+    const result = await probe();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  } while (Date.now() < deadline);
+  throw new Error(message);
+}
+
+async function installFixture(page) {
+  await page.addInitScript(() => {
+    function wrap(api) {
+      if (!api?.core?.invoke) return api;
+      const nativeInvoke = api.core.invoke;
+      let model = "hemmingway-1.5";
+      return {
+        ...api,
+        core: {
+          ...api.core,
+          async invoke(command, args, options) {
+            if (command === "get_config") {
+              const config = await nativeInvoke(command, args, options);
+              return {
+                ...config, onboarding: "done", own_server: true,
+                signed_in: false, user: "Native acceptance",
+              };
+            }
+            if (command === "health") return { ok: true, models: [] };
+            if (command === "status_notice") return null;
+            if (command === "models") return { ids: ["hemmingway-1.5", "hemmingway-1"], pick: model };
+            if (command === "set_model") { model = args.id; return model; }
+            const result = await nativeInvoke(command, args, options);
+            if (command === "save_generated_document") window.__acceptanceSavedFile = result;
+            return result;
+          },
+        },
+      };
+    }
+    if (window.__TAURI__) {
+      window.__TAURI__ = wrap(window.__TAURI__);
+    } else {
+      let bridge;
+      Object.defineProperty(window, "__TAURI__", {
+        configurable: true,
+        get: () => bridge,
+        set: api => { bridge = wrap(api); },
+      });
+    }
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+}
+
+async function run(browser) {
+  const page = await until(async () => {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      const hasNativeBridge = await page.evaluate(() =>
+        typeof window.__TAURI__?.core?.invoke === "function").catch(() => false);
+      if (hasNativeBridge) return page;
+    }
+    return null;
+  }, "Installed Hemmingway WebView2 page did not expose its native bridge.");
+  page.setDefaultTimeout(15000);
+  const config = await page.evaluate(async () => {
+    const { os, version, signed_in } = await window.__TAURI__.core.invoke("get_config");
+    return { os, version, signed_in, userAgent: navigator.userAgent };
+  });
+  assert.equal(config.os, "windows");
+  assert.equal(config.version, version);
+  assert.equal(config.signed_in, false);
+  assert.match(config.userAgent, /Windows.*(?:Chrome|Edg)\//);
+  checks.push("unmodified installed Windows bridge and signed-out configuration");
+
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await installFixture(page);
+  await page.locator("html.native-refined.win").waitFor();
+  await page.getByRole("heading", { name: "What are you writing today?" }).waitFor();
+  await page.locator("#onboard").waitFor({ state: "hidden" });
+  const screenshotDir = path.join(process.env.RUNNER_TEMP || require("node:os").tmpdir(), "hemmingway-windows-ui");
+  await fs.mkdir(screenshotDir, { recursive: true });
+
+  const input = page.locator("#input");
+  const draft = "Keep this draft.";
+  await input.fill(draft);
+  await page.locator(".surprise-starter").click();
+  const seeded = await input.inputValue();
+  assert.ok(seeded.startsWith(draft) && seeded.length > draft.length, "Surprise should append without replacing the draft");
+  checks.push("native writing home and Surprise draft preservation");
+
+  const modelButton = page.locator("#model");
+  await until(async () => (await modelButton.getAttribute("aria-label") || "").includes("Hemmingway-1.5"),
+    "The synthetic model catalogue did not reach the installed UI.");
+  await modelButton.click();
+  assert.equal(await page.locator(".compact-thinking-choice").count(), 4);
+  const model = page.getByRole("radio", { name: "Hemmingway-1", exact: true });
+  await model.click();
+  await until(async () => await model.getAttribute("aria-checked") === "true", "The selected model was not reflected.");
+  const thinking = page.getByRole("radio", { name: "Low", exact: true });
+  await thinking.click();
+  await until(async () => await thinking.getAttribute("aria-checked") === "true", "The selected thinking level was not reflected.");
+  await page.getByRole("button", { name: "Close model options" }).click();
+  assert.match(await modelButton.getAttribute("aria-label"), /Hemmingway-1.*Low/);
+  checks.push("compact model and native thinking selection");
+
+  const rail = page.locator("#rail");
+  if (await page.locator("#unfold").isVisible()) await page.locator("#unfold").click();
+  await rail.locator("[data-view=inbox]").waitFor();
+  await rail.locator("[data-view=automations]").waitFor();
+  await rail.locator("[data-view=activity]").waitFor();
+  const projects = rail.locator(".rail-group").filter({ has: page.locator("summary", { hasText: "Projects" }) });
+  const projectsHeading = projects.locator("summary");
+  const wasOpen = await projects.evaluate(element => element.open);
+  await projectsHeading.click();
+  assert.equal(await projects.evaluate(element => element.open), !wasOpen);
+  await projectsHeading.click();
+  assert.equal(await projects.evaluate(element => element.open), wasOpen);
+  for (const theme of ["dark", "light", "system"]) {
+    const control = rail.locator(`#web-appearance [data-appearance=${theme}]`);
+    await control.click();
+    await until(async () => await control.getAttribute("aria-pressed") === "true", `Theme selection did not update to ${theme}.`);
+  }
+  await page.locator("#fold").click();
+  await page.locator("#unfold").waitFor();
+  assert.equal(await input.inputValue(), seeded);
+  await page.locator("#unfold").click();
+  checks.push("native sidebar navigation, collapsible Projects, theme selection and draft retention");
+
+  await page.keyboard.press("Control+,");
+  await page.locator("#sheet").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  await page.locator("#sheet").waitFor({ state: "hidden" });
+  await page.keyboard.press("Control+n");
+  await until(() => input.evaluate(element => document.activeElement === element), "New chat keyboard shortcut did not focus the composer.");
+  checks.push("Windows keyboard shortcuts and Settings dismissal");
+  await page.screenshot({ path: path.join(screenshotDir, "writing-home.png") });
+
+  await page.evaluate(documentTitle => {
+    S.turns = [{
+      asked: "Draft a report.", said: "The Windows acceptance paragraph can be annotated.",
+      steps: [{
+        name: "create_document", ok: true,
+        result: { document: { format: "pdf", title: documentTitle, sections: [{ type: "paragraph", text: "Native PDF export." }] } },
+      }],
+    }];
+    render();
+  }, title);
+  const paragraph = page.locator(".reply[data-annotation-turn] p").first();
+  await paragraph.scrollIntoViewIfNeeded();
+  await paragraph.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    document.dispatchEvent(new Event("pointerup"));
+  });
+  await page.locator("#annotation-selection").getByRole("button", { name: "Add comment" }).click();
+  const comment = "Tighten this introduction.";
+  await page.getByLabel("What would you like to change?").fill(comment);
+  await page.getByRole("dialog", { name: "Add a comment" }).getByRole("button", { name: "Add comment" }).click();
+  await page.getByRole("button", { name: "1 annotation", exact: true }).click();
+  await page.getByRole("dialog", { name: "Annotations" }).getByText(comment, { exact: true }).waitFor();
+  await page.screenshot({ path: path.join(screenshotDir, "annotation.png") });
+  await page.getByRole("dialog", { name: "Annotations" }).getByRole("button", { name: "Close" }).click();
+  checks.push("installed WebView2 passage selection, comment, and annotation review");
+
+  await page.getByRole("button", { name: "Download .pdf", exact: true }).click();
+  const saved = await until(() => page.evaluate(() => window.__acceptanceSavedFile), "Native PDF save did not return a path.");
+  assert.ok(path.win32.isAbsolute(saved), "Native save must return an absolute Windows path");
+  assert.match(path.win32.basename(saved), /^Hemmingway windows-native-acceptance-\d+\.pdf$/i);
+  const pdf = await fs.readFile(saved);
+  assert.equal(pdf.subarray(0, 5).toString("ascii"), "%PDF-");
+  checks.push("real Rust save command created a PDF from the document preview card");
+  assert.deepEqual(errors, []);
+  console.log(JSON.stringify({
+    result: "PASS", version, checks,
+    limits: "Synthetic document, reply and model catalogue. No account sign-in or live model request.",
+  }));
+}
+
+(async () => {
+  const browser = await until(() => chromium.connectOverCDP(endpoint, { timeout: 3000 }).catch(() => null),
+    "Could not connect to the installed app's WebView2 debugging endpoint.");
+  try { await run(browser); }
+  finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });
