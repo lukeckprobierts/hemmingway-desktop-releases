@@ -4,7 +4,8 @@ const path = require("node:path");
 const { chromium } = require("playwright-core");
 
 const endpoint = process.env.WEBVIEW_CDP || "http://127.0.0.1:9222";
-const version = "0.2.38";
+const version = process.env.HEMMINGWAY_TEST_VERSION;
+assert.match(version || "", /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/, "HEMMINGWAY_TEST_VERSION must be an X.Y.Z release version");
 const checks = [];
 function checked(name) { checks.push(name); console.log("UI PASS " + name); }
 const title = `Windows native acceptance ${Date.now()}`;

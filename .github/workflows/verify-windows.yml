@@ -2,10 +2,24 @@ name: Verify Windows release candidate
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: Candidate release version (X.Y.Z)
+        required: true
+        type: string
+      installer_sha256:
+        description: SHA-256 of the published candidate installer
+        required: true
+        type: string
       upgrade:
-        description: Test signed 0.2.37 to 0.2.38 migration first
+        description: Verify migration from a signed public baseline through the candidate manifest
         type: boolean
         default: false
+      baseline_version:
+        description: Public baseline release version (required for upgrade)
+        type: string
+      baseline_sha256:
+        description: SHA-256 of the public baseline installer (required for upgrade)
+        type: string
 permissions:
   contents: read
 jobs:
@@ -14,8 +28,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Install and test published 0.2.38
+        with:
+          persist-credentials: false
+      - name: Install and test published Windows candidate
         env:
+          HEMMINGWAY_TEST_VERSION: ${{ inputs.version }}
+          HEMMINGWAY_TEST_INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
           HEMMINGWAY_TEST_UPGRADE: ${{ inputs.upgrade }}
+          HEMMINGWAY_TEST_BASELINE_VERSION: ${{ inputs.baseline_version }}
+          HEMMINGWAY_TEST_BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
         shell: pwsh
         run: ./verification/windows.ps1
