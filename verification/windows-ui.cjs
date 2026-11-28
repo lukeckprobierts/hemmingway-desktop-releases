@@ -6,6 +6,7 @@ const { chromium } = require("playwright-core");
 const endpoint = process.env.WEBVIEW_CDP || "http://127.0.0.1:9222";
 const version = "0.2.37";
 const checks = [];
+function checked(name) { checks.push(name); console.log("UI PASS " + name); }
 const title = `Windows native acceptance ${Date.now()}`;
 
 async function until(probe, message, timeout = 30000) {
@@ -79,7 +80,7 @@ async function run(browser) {
   assert.equal(config.version, version);
   assert.equal(config.signed_in, false);
   assert.match(config.userAgent, /Windows.*(?:Chrome|Edg)\//);
-  checks.push("unmodified installed Windows bridge and signed-out configuration");
+  checked("unmodified installed Windows bridge and signed-out configuration");
 
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -96,7 +97,7 @@ async function run(browser) {
   await page.locator(".surprise-starter").click();
   const seeded = await input.inputValue();
   assert.ok(seeded.startsWith(draft) && seeded.length > draft.length, "Surprise should append without replacing the draft");
-  checks.push("native writing home and Surprise draft preservation");
+  checked("native writing home and Surprise draft preservation");
 
   const modelButton = page.locator("#model");
   await until(async () => (await modelButton.getAttribute("aria-label") || "").includes("Hemmingway-1.5"),
@@ -111,7 +112,7 @@ async function run(browser) {
   await until(async () => await thinking.getAttribute("aria-checked") === "true", "The selected thinking level was not reflected.");
   await page.getByRole("button", { name: "Close model options" }).click();
   assert.match(await modelButton.getAttribute("aria-label"), /Hemmingway-1.*Low/);
-  checks.push("compact model and native thinking selection");
+  checked("compact model and native thinking selection");
 
   const rail = page.locator("#rail");
   if (await page.locator("#unfold").isVisible()) await page.locator("#unfold").click();
@@ -134,7 +135,7 @@ async function run(browser) {
   await page.locator("#unfold").waitFor();
   assert.equal(await input.inputValue(), seeded);
   await page.locator("#unfold").click();
-  checks.push("native sidebar navigation, collapsible Projects, theme selection and draft retention");
+  checked("native sidebar navigation, collapsible Projects, theme selection and draft retention");
 
   await page.keyboard.press("Control+,");
   await page.locator("#sheet").waitFor({ state: "visible" });
@@ -142,7 +143,7 @@ async function run(browser) {
   await page.locator("#sheet").waitFor({ state: "hidden" });
   await page.keyboard.press("Control+n");
   await until(() => input.evaluate(element => document.activeElement === element), "New chat keyboard shortcut did not focus the composer.");
-  checks.push("Windows keyboard shortcuts and Settings dismissal");
+  checked("Windows keyboard shortcuts and Settings dismissal");
   await page.screenshot({ path: path.join(screenshotDir, "writing-home.png") });
 
   await page.evaluate(documentTitle => {
@@ -150,7 +151,7 @@ async function run(browser) {
       asked: "Draft a report.", said: "The Windows acceptance paragraph can be annotated.",
       steps: [{
         name: "create_document", ok: true,
-        result: { document: { format: "pdf", title: documentTitle, sections: [{ type: "paragraph", text: "Native PDF export." }] } },
+        result: JSON.stringify({ document: { format: "pdf", title: documentTitle, sections: [{ type: "paragraph", text: "Native PDF export." }] } }),
       }],
     }];
     render();
@@ -172,7 +173,7 @@ async function run(browser) {
   await page.getByRole("dialog", { name: "Annotations" }).getByText(comment, { exact: true }).waitFor();
   await page.screenshot({ path: path.join(screenshotDir, "annotation.png") });
   await page.getByRole("dialog", { name: "Annotations" }).getByRole("button", { name: "Close" }).click();
-  checks.push("installed WebView2 passage selection, comment, and annotation review");
+  checked("installed WebView2 passage selection, comment, and annotation review");
 
   await page.getByRole("button", { name: "Download .pdf", exact: true }).click();
   const saved = await until(() => page.evaluate(() => window.__acceptanceSavedFile), "Native PDF save did not return a path.");
@@ -180,7 +181,7 @@ async function run(browser) {
   assert.match(path.win32.basename(saved), /^Hemmingway windows-native-acceptance-\d+\.pdf$/i);
   const pdf = await fs.readFile(saved);
   assert.equal(pdf.subarray(0, 5).toString("ascii"), "%PDF-");
-  checks.push("real Rust save command created a PDF from the document preview card");
+  checked("real Rust save command created a PDF from the document preview card");
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({
     result: "PASS", version, checks,
