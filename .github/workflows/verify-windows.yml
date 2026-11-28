@@ -1,4 +1,5 @@
 name: Verify Windows release candidate
+run-name: 'Verify ${{ inputs.version }} ${{ inputs.installer_sha256 }} upgrade=${{ inputs.upgrade }}'
 on:
   workflow_dispatch:
     inputs:
