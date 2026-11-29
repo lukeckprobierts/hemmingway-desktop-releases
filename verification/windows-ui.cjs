@@ -55,6 +55,7 @@ async function installFixture(page) {
               };
             }
             if (command === "health") return { ok: true, models: [] };
+            if (command === "ask") throw new Error("The acceptance fixture does not send model requests.");
             if (command === "status_notice") return null;
             if (command === "models") return { ids: ["hemmingway-1.5", "hemmingway-1"], pick: model };
             if (command === "set_model") { model = args.id; return model; }
@@ -184,6 +185,109 @@ async function verifyUpdates(page, screenshotDir) {
   checked("WebView2 update progress, retryable error, collapsed-sidebar ready banner and busy draft recovery (synthetic update states)");
 }
 
+async function verifyComposerAndModelPicker(page, screenshotDir, savedDraft) {
+  const initialViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  await page.setViewportSize({ width: 1080, height: 720 });
+  const input = page.locator("#input");
+  const box = page.locator("#box");
+  const modelButton = page.locator("#model");
+  const shownModel = page.locator("#modellabel");
+  await until(async () => (await shownModel.innerText()).trim() === "H-1.5",
+    "The installed native composer does not show the approved H-1.5 pill.");
+  assert.match(await modelButton.getAttribute("aria-label"), /Model: Hemmingway-1\.5\. Reasoning:/i);
+  assert.equal(await modelButton.getAttribute("aria-haspopup"), "dialog");
+
+  await input.fill("A short draft.");
+  await page.locator("#attach .attach-plus").waitFor({ state: "visible" });
+  await page.locator("#attach .attach-paperclip").waitFor({ state: "hidden" });
+  const context = page.locator("#composer-meta #composer-context");
+  await context.waitFor({ state: "attached" });
+  assert.equal(await context.isVisible(), false, "Own-server chat must not show the hosted context indicator");
+  await until(() => box.evaluate(element => {
+    const rects = ["#attach", "#input", "#model", "#mic", "#send"].map(selector => {
+      const rect = element.querySelector(selector).getBoundingClientRect();
+      return { left: rect.left, center: rect.top + rect.height / 2, width: rect.width };
+    });
+    const ordered = rects.every((rect, index) => rect.width > 0 && (index === 0 || rects[index - 1].left < rect.left));
+    return ordered && rects.every(rect => Math.abs(rect.center - rects[0].center) <= 8);
+  }), "Short native draft must share the controls' row");
+  await input.press("Shift+Enter");
+  assert.equal(await input.inputValue(), "A short draft.\n", "Shift+Enter must insert a newline on desktop");
+  const multiLineDraft = "A short draft.\n\nA second paragraph.";
+  await input.fill(multiLineDraft);
+  await page.locator("#box.tall").waitFor();
+  const multiline = await box.evaluate(element => {
+    const field = element.querySelector("#input").getBoundingClientRect();
+    const attach = element.querySelector("#attach").getBoundingClientRect();
+    const model = element.querySelector("#model").getBoundingClientRect();
+    return field.width >= element.clientWidth - 32 && field.bottom <= Math.min(attach.top, model.top) + 3;
+  });
+  assert.ok(multiline, "Multiline draft must expand above the controls without losing usable width");
+
+  await modelButton.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Model and reasoning", exact: true });
+  await dialog.waitFor({ state: "visible" });
+  assert.equal(await modelButton.getAttribute("aria-expanded"), "true");
+  const modelOptions = dialog.getByRole("radiogroup", { name: "Model", exact: true });
+  const reasoning = dialog.getByRole("radiogroup", { name: "Reasoning", exact: true });
+  const modelOneFive = modelOptions.getByRole("radio", { name: "Hemmingway-1.5", exact: true });
+  const modelOne = modelOptions.getByRole("radio", { name: "Hemmingway-1", exact: true });
+  const cardTitle = dialog.locator(".compact-model-card-title");
+  assert.equal(await modelOneFive.getAttribute("aria-checked"), "true");
+  assert.equal(await modelOptions.getByRole("radio").count(), 2, "Signed-out own-server fixture should list only its available models");
+  assert.equal(await reasoning.getByRole("radio").count(), 4);
+  for (const option of ["off", "low", "med", "xhigh"]) {
+    assert.equal(await reasoning.getByRole("radio", { name: option, exact: true }).count(), 1);
+  }
+  for (const metric of ["speed", "detectability", "instruction"]) {
+    await dialog.locator(`[data-metric="${metric}"] [role="img"]`).waitFor({ state: "visible" });
+  }
+  assert.equal((await cardTitle.innerText()).trim(), "Hemmingway-1.5");
+  await modelOneFive.press("ArrowDown");
+  await until(() => modelOne.evaluate(button => document.activeElement === button),
+    "Arrow navigation did not move focus to the next available model.");
+  await until(async () => (await cardTitle.innerText()).trim() === "Hemmingway-1",
+    "Focused model preview did not update independently of selected model.");
+  assert.equal(await modelOneFive.getAttribute("aria-checked"), "true");
+  assert.equal(await modelOne.getAttribute("aria-checked"), "false");
+  await modelOne.press("Space");
+  await until(async () => await modelOne.getAttribute("aria-checked") === "true", "Model selection did not apply.");
+  const low = reasoning.getByRole("radio", { name: "low", exact: true });
+  if (await low.getAttribute("aria-checked") === "true") {
+    const medium = reasoning.getByRole("radio", { name: "med", exact: true });
+    await medium.click();
+    await until(async () => await medium.getAttribute("aria-checked") === "true", "Native medium reasoning selection did not apply.");
+  }
+  await low.click();
+  await until(async () => await low.getAttribute("aria-checked") === "true", "Native reasoning selection did not apply.");
+  assert.equal((await shownModel.innerText()).trim(), "H-1");
+  assert.match(await modelButton.getAttribute("aria-label"), /Model: Hemmingway-1\. Reasoning: Low/i);
+  assert.equal(await input.inputValue(), multiLineDraft);
+  const pickerScreenshot = await page.screenshot({ path: path.join(screenshotDir, "model-picker.png") });
+  assert.ok(pickerScreenshot.length < 500000, "Model picker acceptance screenshot unexpectedly large");
+  console.log("MODEL_PICKER_PNG " + pickerScreenshot.toString("base64"));
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await modelButton.getAttribute("aria-expanded"), "false");
+  assert.equal(await modelButton.evaluate(button => document.activeElement === button), true);
+
+  await page.setViewportSize({ width: 640, height: 480 });
+  await modelButton.click();
+  await page.locator("#menu.compact-model-inline").waitFor({ state: "visible" });
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 640 && bounds.y + bounds.height <= 480,
+    "Model and reasoning dialog must fit the narrow native window");
+  await low.scrollIntoViewIfNeeded();
+  assert.equal(await dialog.isVisible(), true, "Scrolling the picker must keep it open");
+  assert.equal(await low.getAttribute("aria-checked"), "true");
+  await dialog.getByRole("button", { name: "Close model options" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await input.inputValue(), multiLineDraft);
+  await page.setViewportSize(initialViewport);
+  await input.fill(savedDraft);
+  checked("native web-parity composer and model picker, keyboard selection, draft retention, and narrow layout");
+}
+
 async function run(browser) {
   const page = await until(async () => {
     for (const page of browser.contexts().flatMap(context => context.pages())) {
@@ -221,20 +325,7 @@ async function run(browser) {
   assert.ok(seeded.startsWith(draft) && seeded.length > draft.length, "Surprise should append without replacing the draft");
   checked("native writing home and Surprise draft preservation");
 
-  const modelButton = page.locator("#model");
-  await until(async () => (await modelButton.getAttribute("aria-label") || "").includes("Hemmingway-1.5"),
-    "The synthetic model catalogue did not reach the installed UI.");
-  await modelButton.click();
-  assert.equal(await page.locator(".compact-thinking-choice").count(), 4);
-  const model = page.getByRole("radio", { name: "Hemmingway-1", exact: true });
-  await model.click();
-  await until(async () => await model.getAttribute("aria-checked") === "true", "The selected model was not reflected.");
-  const thinking = page.getByRole("radio", { name: "Low", exact: true });
-  await thinking.click();
-  await until(async () => await thinking.getAttribute("aria-checked") === "true", "The selected thinking level was not reflected.");
-  await page.getByRole("button", { name: "Close model options" }).click();
-  assert.match(await modelButton.getAttribute("aria-label"), /Hemmingway-1.*Low/);
-  checked("compact model and native thinking selection");
+  await verifyComposerAndModelPicker(page, screenshotDir, seeded);
 
   const rail = page.locator("#rail");
   if (await page.locator("#unfold").isVisible()) await page.locator("#unfold").click();
