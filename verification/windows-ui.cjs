@@ -239,9 +239,12 @@ async function verifyComposerAndModelPicker(page, screenshotDir, savedDraft) {
   for (const option of ["off", "low", "med", "xhigh"]) {
     assert.equal(await reasoning.getByRole("radio", { name: option, exact: true }).count(), 1);
   }
-  for (const metric of ["speed", "detectability", "instruction"]) {
+  for (const metric of ["speed", "detectability", "instruction", "censorship"]) {
     await dialog.locator(`[data-metric="${metric}"] [role="img"]`).waitFor({ state: "visible" });
   }
+  assert.match(await dialog.locator('[data-metric="censorship"] [role="img"]').getAttribute('aria-label'), /rating 7 of 10/);
+  const labels = await dialog.locator('.compact-model-metric-label').evaluateAll(nodes=>nodes.map(n=>getComputedStyle(n).fontSize));
+  assert.deepEqual(labels,['9px','9px','9px','9px']);
   assert.equal((await cardTitle.innerText()).trim(), "Hemmingway-1.5");
   await modelOneFive.press("ArrowDown");
   await until(() => modelOne.evaluate(button => document.activeElement === button),
@@ -326,6 +329,31 @@ async function run(browser) {
   checked("native writing home and Surprise draft preservation");
 
   await verifyComposerAndModelPicker(page, screenshotDir, seeded);
+  const originalViewport=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  await page.setViewportSize({width:1280,height:800});
+  if(await page.locator('#unfold').isVisible())await page.locator('#unfold').click();
+  const sidebarWidth=()=>page.locator('#rail').evaluate(e=>Math.round(e.getBoundingClientRect().width));
+  await until(async()=>await sidebarWidth()===218,'Initial sidebar width');
+  const grip=page.getByRole('separator',{name:'Resize sidebar',exact:true});
+  const gripBox=await grip.boundingBox();
+  await page.mouse.move(gripBox.x+gripBox.width/2,200);await page.mouse.down();
+  await page.mouse.move(gripBox.x+gripBox.width/2+182,200,{steps:12});await page.mouse.up();
+  await until(async()=>await sidebarWidth()===400,'Pointer sidebar width');
+  await page.locator('#fold').click();await page.locator('#unfold').click();
+  await until(async()=>await sidebarWidth()===400,'Sidebar width retained after reopen');
+  await grip.focus();await page.keyboard.press('ArrowRight');
+  await until(async()=>await sidebarWidth()===410,'Keyboard sidebar width');
+  await page.setViewportSize({width:760,height:800});
+  await until(async()=>await sidebarWidth()===340,'Sidebar clamped for narrow viewport');
+  await page.setViewportSize({width:1280,height:800});
+  await until(async()=>await sidebarWidth()===410,'Sidebar preferred width restored');
+  await page.reload();await page.locator('#onboard').waitFor({state:'hidden'});
+  await until(async()=>await sidebarWidth()===410,'Sidebar width retained after reload');
+  await grip.focus();await page.keyboard.press('Home');
+  await until(async()=>await sidebarWidth()===218,'Keyboard sidebar minimum');
+  await page.setViewportSize(originalViewport);await input.fill(seeded);
+  checked('installed Windows sidebar pointer drag, keyboard resizing, collapse/reopen, viewport clamp/restore and reload persistence; compact Censorship metrics');
+
 
   const rail = page.locator("#rail");
   if (await page.locator("#unfold").isVisible()) await page.locator("#unfold").click();
