@@ -14,12 +14,14 @@ function Receive-HttpsFile([string] $Uri, [string] $Destination) {
 function Get-PinnedAsset([string] $Name, [string] $Digest) {
   $asset = Join-Path $work $Name
   Write-Host "Windows QA downloading $Name"
-  Receive-HttpsFile "$releaseBase/$Name" $asset
+  $base = if ($Name -eq 'windows-unlocked-web.zip') { $webReleaseBase } else { $releaseBase }
+  Receive-HttpsFile "$base/$Name" $asset
   if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Digest) { throw "SHA-256 mismatch for $Name" }
   return $asset
 }
 $work = Join-Path $env:RUNNER_TEMP 'hemmingway-unlocked-qa'
-$releaseBase = "https://github.com/lukeckprobierts/hemmingway-desktop-releases/releases/download/desktop-unlocked-preview-v$version"
+$releaseBase = "https://github.com/lukeckprobierts/hemmingway-desktop-releases/releases/download/v$version"
+$webReleaseBase = "https://github.com/lukeckprobierts/hemmingway-desktop-releases/releases/download/desktop-unlocked-preview-v$version"
 $null = New-Item -ItemType Directory -Path $work
 Write-Host 'Windows QA phase: fetch pinned installer and web snapshot'
 $installer = Get-PinnedAsset "Hemmingway_${version}_x64-setup.exe" $installerSha
