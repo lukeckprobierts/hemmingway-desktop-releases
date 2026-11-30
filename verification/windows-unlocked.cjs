@@ -28,6 +28,20 @@ const issued = new Set();
 const failedRequests = [];
 let usedHandoffs = 0;
 let mintedHandoffs = 0;
+let currentPhase = "setup";
+
+function phase(label) {
+  currentPhase = label;
+  console.log("WINDOWS_UNLOCKED_PHASE " + label);
+}
+
+function withDeadline(operation, label, ms = 15_000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Timed out: " + label)), ms);
+  });
+  return Promise.race([Promise.resolve().then(operation), timeout]).finally(() => clearTimeout(timer));
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -140,7 +154,7 @@ function listening(server, port) {
 async function until(probe, label, timeout = 30_000) {
   const deadline = Date.now() + timeout;
   do {
-    const value = await probe();
+    const value = await withDeadline(probe, label + " probe", 8_000);
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 200));
   } while (Date.now() < deadline);
@@ -188,6 +202,7 @@ async function completeFirstVisit(hosted) {
 }
 
 async function test(browser, appPid) {
+  phase("find native main WebView2 page");
   const main = await until(async () => {
     for (const page of allPages(browser)) {
       const native = await page.evaluate(() =>
@@ -197,17 +212,20 @@ async function test(browser, appPid) {
     return null;
   }, "real Windows native main WebView2 target");
   main.setDefaultTimeout(25_000);
-  const initial = await main.evaluate(async () => {
+  phase("read native get_config");
+  const initial = await withDeadline(() => main.evaluate(async () => {
     const config = await window.__TAURI__.core.invoke("get_config");
     return { os: config.os, version: config.version, signedIn: config.signed_in, ua: navigator.userAgent };
-  });
+  }), "native get_config");
   assert.equal(initial.os, "windows");
   assert.equal(initial.version, version);
   assert.equal(initial.signedIn, false);
   assert.match(initial.ua, /Windows.*(?:Chrome|Edg)\//);
-  await main.evaluate(({ email }) =>
-    window.__TAURI__.core.invoke("auth_sign_in", { email, password: "synthetic-qa-password" }), account);
-  await main.reload({ waitUntil: "domcontentloaded" });
+  phase("sign in to loopback account via native IPC");
+  await withDeadline(() => main.evaluate(({ email }) =>
+    window.__TAURI__.core.invoke("auth_sign_in", { email, password: "synthetic-qa-password" }), account), "native sign-in");
+  phase("wait for original editor to finish booting");
+  await main.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
   const mainInput = main.locator("#input");
   await main.locator("#wise").waitFor({ state: "visible" });
   await main.waitForFunction(() => document.activeElement?.id === "input" && document.querySelector("#onboard").hidden);
@@ -220,6 +238,8 @@ async function test(browser, appPid) {
 
   const childTarget = () => allPages(browser).find(page => page.url().startsWith(wise + "/app/"));
   for (const modelReturn of [false, true]) {
+    const lap = modelReturn ? "picker lap" : "toggle lap";
+    phase(lap + " enter Unlocked");
     if (modelReturn) {
       await main.locator("#model").click();
       await main.getByRole("radio", { name: "Hemmingway-Unlocked", exact: true }).click();
@@ -227,19 +247,22 @@ async function test(browser, appPid) {
       await main.locator("#wise").click();
     }
     const hosted = await until(childTarget, "real HTTPS hosted WebView2 child");
+    phase(lap + " wait for hosted controls and first-use gates");
     hosted.setDefaultTimeout(25_000);
     const header = hosted.locator("#bar");
     const exit = header.getByRole("button", { name: "Exit Unlocked", exact: true });
     await exit.waitFor();
     await completeFirstVisit(hosted);
     assert.deepEqual(osWindows(appPid), win, "Unlocked must use the same OS window");
-    const surface = await hosted.evaluate(async () => ({
+    phase(lap + " verify hosted IPC isolation");
+    const surface = await withDeadline(() => hosted.evaluate(async () => ({
       host: new URL(location.href).origin,
       tauriWindow: window.__TAURI_INTERNALS__.metadata.currentWindow.label,
       tauriView: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
       nativeCommandDenied: await window.__TAURI_INTERNALS__.invoke("get_config").then(() => false, () => true),
-    }));
+    })), lap + " remote IPC denial");
     assert.deepEqual(surface, { host: wise, tauriWindow: "main", tauriView: "unlocked", nativeCommandDenied: true });
+    phase(lap + " open Max plans and use Back");
     const max = header.getByRole("button", { name: "Unlocked Max", exact: true });
     await max.waitFor();
     const hostedInput = hosted.locator("#input");
@@ -254,6 +277,7 @@ async function test(browser, appPid) {
     await hosted.locator("#pad.plans").waitFor({ state: "hidden" });
     assert.equal(await hostedInput.inputValue(), hostedDraft, "Plans Back must preserve Unlocked draft");
     assert.deepEqual(osWindows(appPid), win, "Opening Plans and returning must keep the native window");
+    phase(lap + " leave Unlocked and verify original editor");
     if (modelReturn) {
       await hosted.locator("#model").click();
       await hosted.getByRole("radio", { name: "Hemmingway-1", exact: true }).click();
@@ -265,12 +289,14 @@ async function test(browser, appPid) {
     assert.equal(await mainInput.inputValue(), draft, "Standard draft must survive Unlocked");
     assert.deepEqual(osWindows(appPid), win, "Returning to Standard must keep the native window");
   }
-  const model = await main.evaluate(() => window.__TAURI__.core.invoke("models"));
+  phase("verify active model and both one-time handoffs");
+  const model = await withDeadline(() => main.evaluate(() => window.__TAURI__.core.invoke("models")), "native models");
   assert.equal(model.pick, "hemmingway-1");
   assert.equal(mintedHandoffs, 2);
   assert.equal(usedHandoffs, 2);
   assert.deepEqual(failedRequests, []);
-  await main.evaluate(() => window.__TAURI__.core.invoke("auth_sign_out"));
+  phase("sign out synthetic account");
+  await withDeadline(() => main.evaluate(() => window.__TAURI__.core.invoke("auth_sign_out")), "native sign-out");
   console.log("WINDOWS_UNLOCKED_EVIDENCE " + JSON.stringify({
     result: "PASS", version, installerSha256: process.env.HW_WIN_INSTALLER_SHA,
     installedExeSha256: process.env.HW_WIN_EXE_SHA, generatedWebSha256: process.env.HW_WIN_WEB_SHA,
@@ -284,6 +310,10 @@ async function test(browser, appPid) {
 }
 
 (async () => {
+  const guard = setTimeout(() => {
+    console.error("WINDOWS_UNLOCKED_TIMEOUT last phase: " + currentPhase);
+    process.exit(124);
+  }, 165_000);
   const local = http.createServer(handler);
   const hosted = https.createServer({
     pfx: await fs.readFile(process.env.HW_WIN_TEST_PFX), passphrase: "isolated-windows-qa-loopback",
@@ -291,16 +321,28 @@ async function test(browser, appPid) {
   let app;
   let browser;
   try {
+    phase("start isolated HTTP and HTTPS fixture");
     await listening(local, 48851);
     await listening(hosted, 48852);
+    phase("launch installed app and attach WebView2 CDP");
     app = spawn(process.env.HW_WIN_EXE, [], { stdio: "ignore" });
     app.on("error", error => console.error("Could not start the installed candidate", error.message));
     browser = await until(() => chromium.connectOverCDP(debug, { timeout: 2_000 }).catch(() => null), "WebView2 debugging endpoint");
     await test(browser, app.pid);
   } finally {
-    if (browser) await browser.close();
-    if (app && app.exitCode === null) app.kill();
-    local.close();
-    hosted.close();
+    try {
+      if (browser) await withDeadline(() => browser.close(), "disconnect CDP", 5_000);
+    } finally {
+      if (app && app.exitCode === null) app.kill();
+      local.closeAllConnections();
+      hosted.closeAllConnections();
+      local.close();
+      hosted.close();
+      clearTimeout(guard);
+    }
   }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(error => {
+  console.error("WINDOWS_UNLOCKED_FAIL phase: " + currentPhase);
+  console.error(error);
+  process.exitCode = 1;
+});
