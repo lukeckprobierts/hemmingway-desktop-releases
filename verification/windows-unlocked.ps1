@@ -61,17 +61,47 @@ $debugPolicy = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowse
 $null = New-Item -Path $debugPolicy -Force
 if ((Get-Item $debugPolicy).GetValueNames() -contains 'hemmingway.exe') { throw 'An existing debugging policy is already present' }
 
-$certificate = $null
+$key = $certificate = $publicCertificate = $trust = $null
+$trustInstalled = $false
 $installedPolicy = $false
 try {
-  Write-Host 'Windows QA phase: prepare isolated WebView2 profile and localhost TLS'
-  $certificate = New-SelfSignedCertificate -DnsName @('wise.localhost', 'localhost') -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
-  $password = ConvertTo-SecureString 'isolated-windows-qa-loopback' -AsPlainText -Force
+  # Generate in memory with .NET. The Windows CurrentUser Root import can open
+  # a security dialog on the noninteractive hosted runner.
+  Write-Host 'Windows QA TLS: generate a short-lived localhost server certificate'
+  $key = [System.Security.Cryptography.RSA]::Create(2048)
+  $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+    'CN=wise.localhost', $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+  )
+  $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+  $san.AddDnsName('wise.localhost')
+  $san.AddDnsName('localhost')
+  $request.CertificateExtensions.Add($san.Build())
+  $request.CertificateExtensions.Add(
+    [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
+  )
+  $usage = [System.Security.Cryptography.OidCollection]::new()
+  $null = $usage.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1'))
+  $request.CertificateExtensions.Add(
+    [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($usage, $true)
+  )
+  $now = [DateTimeOffset]::UtcNow
+  $certificate = $request.CreateSelfSigned($now.AddMinutes(-2), $now.AddHours(2))
+
+  Write-Host 'Windows QA TLS: export the fixture private key only to temporary runner storage'
   $env:HW_WIN_TEST_PFX = Join-Path $work 'loopback.pfx'
-  $cer = Join-Path $work 'loopback.cer'
-  $null = Export-PfxCertificate -Cert $certificate -FilePath $env:HW_WIN_TEST_PFX -Password $password
-  $null = Export-Certificate -Cert $certificate -FilePath $cer
-  $null = Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\CurrentUser\Root'
+  [System.IO.File]::WriteAllBytes($env:HW_WIN_TEST_PFX, $certificate.Export('Pfx', 'isolated-windows-qa-loopback'))
+  $publicCertificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certificate.RawData)
+  if ($publicCertificate.HasPrivateKey) { throw 'Only the public loopback certificate may be trusted' }
+
+  Write-Host 'Windows QA TLS: trust only this public loopback certificate on the ephemeral runner'
+  $trust = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+  $trust.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+  $trust.Add($publicCertificate)
+  $trustInstalled = $true
+  if (!$trust.Certificates.Contains($publicCertificate)) { throw 'The runner did not record the loopback certificate' }
+
+  Write-Host 'Windows QA TLS: install the isolated WebView2 CDP policy'
   $null = New-ItemProperty -Path $debugPolicy -Name 'hemmingway.exe' -Value $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -PropertyType String
   $installedPolicy = $true
 
@@ -107,8 +137,16 @@ try {
 } finally {
   Get-Process hemmingway -ErrorAction SilentlyContinue | Stop-Process -Force
   if ($installedPolicy) { Remove-ItemProperty -Path $debugPolicy -Name 'hemmingway.exe' -ErrorAction SilentlyContinue }
-  if ($certificate) {
-    Remove-Item "Cert:\CurrentUser\Root\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue
-    Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue
+  try {
+    if ($trustInstalled) {
+      Write-Host 'Windows QA TLS: remove the dedicated loopback trust entry'
+      $trust.Remove($publicCertificate)
+    }
+  } finally {
+    if ($trust) { $trust.Dispose() }
+    if ($publicCertificate) { $publicCertificate.Dispose() }
+    if ($certificate) { $certificate.Dispose() }
+    if ($key) { $key.Dispose() }
+    if ($env:HW_WIN_TEST_PFX) { Remove-Item -LiteralPath $env:HW_WIN_TEST_PFX -ErrorAction SilentlyContinue }
   }
 }
