@@ -20,7 +20,7 @@ permissions:
 jobs:
   unlocked:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v7
         with:

@@ -6,9 +6,15 @@ if ($version -cnotmatch '\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\z') { 
 if ($installerSha -cnotmatch '\A[0-9a-f]{64}\z' -or $webSha -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Expected lowercase SHA-256 digests' }
 if ($env:GITHUB_REPOSITORY -cne 'lukeckprobierts/hemmingway-desktop-releases' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Run on the existing public Windows runner' }
 
+function Receive-HttpsFile([string] $Uri, [string] $Destination) {
+  & curl.exe --fail --silent --show-error --location --retry 0 --connect-timeout 10 --max-time 30 --output $Destination $Uri
+  if ($LASTEXITCODE -ne 0) { throw "HTTPS download exited $LASTEXITCODE" }
+}
+
 function Get-PinnedAsset([string] $Name, [string] $Digest) {
   $asset = Join-Path $work $Name
-  Invoke-WebRequest -Uri "$releaseBase/$Name" -OutFile $asset -TimeoutSec 100
+  Write-Host "Windows QA downloading $Name"
+  Receive-HttpsFile "$releaseBase/$Name" $asset
   if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Digest) { throw "SHA-256 mismatch for $Name" }
   return $asset
 }
@@ -72,9 +78,17 @@ try {
   Copy-Item "$PSScriptRoot/windows-unlocked.cjs" "$work/windows-unlocked.cjs"
   Push-Location $work
   try {
-    Write-Host 'Windows QA phase: install the pinned Playwright CDP client'
-    npm install --no-save --no-audit --no-fund --fetch-retries=1 --fetch-timeout=15000 playwright-core@1.64.0
-    if ($LASTEXITCODE -ne 0) { throw 'Windows WebView2 CDP test dependency could not be installed' }
+    Write-Host 'Windows QA phase: fetch the SHA-512-pinned Playwright CDP client'
+    $tgz = Join-Path $work 'playwright-core-1.64.0.tgz'
+    Receive-HttpsFile 'https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.0.tgz' $tgz
+    $integrity = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash -LiteralPath $tgz -Algorithm SHA512).Hash))
+    if ($integrity -cne 'T9r+MZkTECl2+oUcZ26YgZzTrYidTsIhYYkJix+6iDOymOb1FB2RLLSOxRGnZGv5DStt+aduIVbt+E8WygXYpg==') {
+      throw 'Playwright tarball SHA-512 differs from the reviewed registry package'
+    }
+    $playwright = Join-Path $work 'node_modules/playwright-core'
+    $null = New-Item -ItemType Directory -Force -Path $playwright
+    & tar.exe -xzf $tgz -C $playwright --strip-components=1
+    if ($LASTEXITCODE -ne 0) { throw 'The pinned Playwright package could not be extracted' }
     Write-Host 'Windows QA phase: run the native WebView2 acceptance script'
     $stdout = Join-Path $work 'acceptance.stdout.log'
     $stderr = Join-Path $work 'acceptance.stderr.log'
