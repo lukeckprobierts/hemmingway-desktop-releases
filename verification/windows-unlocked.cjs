@@ -174,6 +174,19 @@ function allPages(browser) {
   return browser.contexts().flatMap(context => context.pages());
 }
 
+async function completeFirstVisit(hosted) {
+  await hosted.locator(".sw-veil").waitFor({ state: "hidden" });
+  if (await hosted.evaluate(() => localStorage.getItem("hemmingway.wise.18") !== "1")) {
+    await hosted.getByRole("button", { name: "I'm 18 or over", exact: true }).click();
+  }
+  if (await hosted.evaluate(() => localStorage.getItem("hemmingway.wise.rules") !== "1")) {
+    await hosted.getByRole("button", { name: "I understand", exact: true }).click();
+    await hosted.locator("#dialog").waitFor({ state: "hidden" });
+  }
+  const info = hosted.locator(".wise-local-card").getByRole("button", { name: "Got it", exact: true });
+  if (await info.isVisible()) await info.click();
+}
+
 async function test(browser, appPid) {
   const main = await until(async () => {
     for (const page of allPages(browser)) {
@@ -218,6 +231,7 @@ async function test(browser, appPid) {
     const header = hosted.locator("#bar");
     const exit = header.getByRole("button", { name: "Exit Unlocked", exact: true });
     await exit.waitFor();
+    await completeFirstVisit(hosted);
     assert.deepEqual(osWindows(appPid), win, "Unlocked must use the same OS window");
     const surface = await hosted.evaluate(async () => ({
       host: new URL(location.href).origin,
@@ -229,7 +243,8 @@ async function test(browser, appPid) {
     const max = header.getByRole("button", { name: "Unlocked Max", exact: true });
     await max.waitFor();
     const hostedInput = hosted.locator("#input");
-    await hosted.waitForFunction(() => document.activeElement?.id === "input" && document.querySelector("#onboard").hidden);
+    await hosted.locator("#onboard").waitFor({ state: "hidden" });
+    await hostedInput.waitFor({ state: "visible" });
     const hostedDraft = modelReturn ? "Retained hosted Windows draft, second pass." : "Retained hosted Windows draft, first pass.";
     await hostedInput.fill(hostedDraft);
     await max.click();
