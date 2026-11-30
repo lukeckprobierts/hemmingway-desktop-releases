@@ -1,42 +1,34 @@
-name: Verify Windows release candidate
-run-name: 'Verify ${{ inputs.version }} ${{ inputs.installer_sha256 }} upgrade=${{ inputs.upgrade }}'
+name: Verify Windows Unlocked candidate
+run-name: 'Windows Unlocked ${{ inputs.version }} ${{ inputs.installer_sha256 }}'
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Candidate release version (X.Y.Z)
+        description: Candidate X.Y.Z
         required: true
         type: string
       installer_sha256:
-        description: SHA-256 of the published candidate installer
+        description: SHA-256 of the candidate NSIS installer
         required: true
         type: string
-      upgrade:
-        description: Verify migration from a signed public baseline through the candidate manifest
-        type: boolean
-        default: false
-      baseline_version:
-        description: Public baseline release version (required for upgrade)
-        type: string
-      baseline_sha256:
-        description: SHA-256 of the public baseline installer (required for upgrade)
+      web_sha256:
+        description: SHA-256 of the generated public web snapshot
+        required: true
         type: string
 permissions:
   contents: read
 jobs:
-  native-windows:
+  unlocked:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install and test published Windows candidate
-        env:
-          HEMMINGWAY_TEST_VERSION: ${{ inputs.version }}
-          HEMMINGWAY_TEST_INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
-          HEMMINGWAY_TEST_UPGRADE: ${{ inputs.upgrade }}
-          HEMMINGWAY_TEST_BASELINE_VERSION: ${{ inputs.baseline_version }}
-          HEMMINGWAY_TEST_BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+      - name: Install candidate and exercise Windows WebView2
         shell: pwsh
-        run: ./verification/windows.ps1
+        env:
+          HW_WIN_VERSION: ${{ inputs.version }}
+          HW_WIN_INSTALLER_SHA: ${{ inputs.installer_sha256 }}
+          HW_WIN_WEB_SHA: ${{ inputs.web_sha256 }}
+        run: ./verification/windows-unlocked.ps1

@@ -1,0 +1,291 @@
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
+const fs = require("node:fs/promises");
+const http = require("node:http");
+const https = require("node:https");
+const path = require("node:path");
+const { chromium } = require("playwright-core");
+
+const version = process.env.HW_WIN_VERSION;
+const root = process.env.HW_WIN_SITE;
+const wise = "https://wise.localhost:48852";
+const debug = "http://127.0.0.1:9222";
+const account = {
+  id: "windows-qa", email: "windows-qa@example.test", name: "Windows QA",
+  created_at: "2020-01-01T00:00:00Z", email_verified: true,
+  plan: "max", wise: true, wise_open: true, wise_url: wise, pricing_unlocked: true,
+  models: ["hemmingway-1.5", "hemmingway-1"],
+};
+const tiers = [
+  { plan: "plus", name: "Plus", usd: 20, times: 1 },
+  { plan: "pro", name: "Pro", usd: 60, times: 3 },
+  { plan: "max", name: "Max", usd: 120, times: 6 },
+];
+const nativeToken = randomBytes(24).toString("base64url");
+const browserToken = randomBytes(24).toString("base64url");
+const issued = new Set();
+const failedRequests = [];
+let usedHandoffs = 0;
+let mintedHandoffs = 0;
+
+const MIME = {
+  ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png",
+  ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon",
+};
+
+function json(response, status, body, headers = {}) {
+  response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers });
+  response.end(JSON.stringify(body));
+}
+
+async function bodyOf(request) {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+async function serve(request, response) {
+  const pathname = new URL(request.url, "http://localhost").pathname;
+  const native = request.headers.authorization === "Bearer " + nativeToken;
+  const web = (request.headers.cookie || "").split("; ").includes("qa-session=" + browserToken);
+  switch (pathname) {
+    case "/api/auth/sign-in/email": {
+      const requestBody = await bodyOf(request);
+      if (request.socket.encrypted || requestBody.email !== account.email || requestBody.password !== "synthetic-qa-password") {
+        return json(response, 401, {});
+      }
+      return json(response, 200, { user: account }, { "set-auth-token": nativeToken });
+    }
+    case "/api/auth/one-time-token/generate": {
+      if (!native) return json(response, 401, {});
+      const token = randomBytes(24).toString("base64url");
+      issued.add(token);
+      mintedHandoffs++;
+      return json(response, 200, { token });
+    }
+    case "/api/auth/one-time-token/verify": {
+      const requestBody = await bodyOf(request);
+      if (!request.socket.encrypted || !issued.delete(requestBody.token)) return json(response, 401, {});
+      usedHandoffs++;
+      return json(response, 200, { user: account }, {
+        "Set-Cookie": "qa-session=" + browserToken + "; Path=/; HttpOnly; Secure; SameSite=Lax",
+      });
+    }
+    case "/api/me":
+      return native || web ? json(response, 200, account) : json(response, 401, {});
+    case "/api/client/storage-ready":
+      return json(response, 200, { protocol: 1, ready: true });
+    case "/api/providers":
+      return json(response, 200, { providers: [] });
+    case "/api/wise/credit":
+      if (!web) return json(response, 401, {});
+      return json(response, 200, {
+        one_plan: true, membership: { plan: "max", name: "Max", source: "stitch" }, tiers,
+      });
+    case "/api/billing":
+      return json(response, 200, {
+        plan: "max", access_plan: "max", allowance_plan: "max", stitch_pay: false, plans: [
+          { id: "free", name: "Free", price_usd: 0 },
+          ...tiers.map(t => ({ id: t.plan, name: t.name, price_usd: t.usd, times: t.times })),
+        ],
+      });
+    case "/api/sync":
+      return json(response, 200, { chats: [], turns: [], people: [], memory: [], projects: [], cursor: 0 });
+    case "/api/health":
+    case "/health":
+      return json(response, 200, { ok: true, models: account.models });
+    case "/v1/chat/completions":
+    case "/api/guest/chat":
+      failedRequests.push(pathname);
+      return json(response, 403, { error: "Acceptance cannot send a model request." });
+  }
+  if (pathname.startsWith("/api/")) return json(response, 200, {});
+  if (pathname.startsWith("/app/") || pathname.startsWith("/media/")) {
+    const relative = pathname === "/app/" ? "app/index.html" : pathname.slice(1);
+    const target = path.resolve(root, relative);
+    const within = path.relative(root, target);
+    if (within.startsWith("..") || path.isAbsolute(within)) return json(response, 404, {});
+    const data = await fs.readFile(target).catch(() => null);
+    if (data) {
+      response.writeHead(200, {
+        "Content-Type": MIME[path.extname(target)] || "application/octet-stream",
+        "Cache-Control": "no-store",
+      });
+      response.end(data);
+      return;
+    }
+  }
+  response.writeHead(404);
+  response.end();
+}
+
+function handler(request, response) {
+  serve(request, response).catch(error => {
+    console.error("Fixture request failed", request.method, request.url, error.message);
+    if (!response.headersSent) json(response, 500, {});
+    else response.end();
+  });
+}
+
+function listening(server, port) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", resolve);
+  });
+}
+
+async function until(probe, label, timeout = 30_000) {
+  const deadline = Date.now() + timeout;
+  do {
+    const value = await probe();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  } while (Date.now() < deadline);
+  throw new Error("Timed out: " + label);
+}
+
+function osWindows(pid) {
+  const script = [
+    "Add-Type @'",
+    'using System; using System.Collections.Generic; using System.Runtime.InteropServices;',
+    'public static class WindowProbe {',
+    'private delegate bool Callback(IntPtr h, IntPtr p);',
+    '[DllImport("user32.dll")] private static extern bool EnumWindows(Callback f, IntPtr p);',
+    '[DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);',
+    '[DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);',
+    'public static long[] Visible(uint pid) { var a = new List<long>();',
+    'EnumWindows((h,p) => { uint got; GetWindowThreadProcessId(h,out got);',
+    'if (got == pid && IsWindowVisible(h)) a.Add(h.ToInt64()); return true; }, IntPtr.Zero);',
+    'return a.ToArray(); } }',
+    "'@",
+    "ConvertTo-Json -InputObject @([WindowProbe]::Visible(" + pid + ")) -Compress",
+  ].join("\r\n");
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-EncodedCommand",
+    Buffer.from(script, "utf16le").toString("base64"),
+  ], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+  return JSON.parse(output.replace(/^\uFEFF/, "").trim());
+}
+
+function allPages(browser) {
+  return browser.contexts().flatMap(context => context.pages());
+}
+
+async function test(browser, appPid) {
+  const main = await until(async () => {
+    for (const page of allPages(browser)) {
+      const native = await page.evaluate(() =>
+        typeof window.__TAURI__?.core?.invoke === "function").catch(() => false);
+      if (native) return page;
+    }
+    return null;
+  }, "real Windows native main WebView2 target");
+  main.setDefaultTimeout(25_000);
+  const initial = await main.evaluate(async () => {
+    const config = await window.__TAURI__.core.invoke("get_config");
+    return { os: config.os, version: config.version, signedIn: config.signed_in, ua: navigator.userAgent };
+  });
+  assert.equal(initial.os, "windows");
+  assert.equal(initial.version, version);
+  assert.equal(initial.signedIn, false);
+  assert.match(initial.ua, /Windows.*(?:Chrome|Edg)\//);
+  await main.evaluate(({ email }) =>
+    window.__TAURI__.core.invoke("auth_sign_in", { email, password: "synthetic-qa-password" }), account);
+  await main.reload({ waitUntil: "domcontentloaded" });
+  const mainInput = main.locator("#input");
+  await main.locator("#wise").waitFor({ state: "visible" });
+  await main.waitForFunction(() => document.activeElement?.id === "input" && document.querySelector("#onboard").hidden);
+  const win = osWindows(appPid);
+  assert.equal(win.length, 1, "Expected one visible app window before switching");
+  const marker = randomBytes(8).toString("hex");
+  await main.evaluate(m => { window.__unlockedQaOriginalView = m; }, marker);
+  const draft = "Original unsent Windows draft " + marker;
+  await mainInput.fill(draft);
+
+  const childTarget = () => allPages(browser).find(page => page.url().startsWith(wise + "/app/"));
+  for (const modelReturn of [false, true]) {
+    if (modelReturn) {
+      await main.locator("#model").click();
+      await main.getByRole("radio", { name: "Hemmingway-Unlocked", exact: true }).click();
+    } else {
+      await main.locator("#wise").click();
+    }
+    const hosted = await until(childTarget, "real HTTPS hosted WebView2 child");
+    hosted.setDefaultTimeout(25_000);
+    const header = hosted.locator("#bar");
+    const exit = header.getByRole("button", { name: "Exit Unlocked", exact: true });
+    await exit.waitFor();
+    assert.deepEqual(osWindows(appPid), win, "Unlocked must use the same OS window");
+    const surface = await hosted.evaluate(async () => ({
+      host: new URL(location.href).origin,
+      tauriWindow: window.__TAURI_INTERNALS__.metadata.currentWindow.label,
+      tauriView: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
+      nativeCommandDenied: await window.__TAURI_INTERNALS__.invoke("get_config").then(() => false, () => true),
+    }));
+    assert.deepEqual(surface, { host: wise, tauriWindow: "main", tauriView: "unlocked", nativeCommandDenied: true });
+    const max = header.getByRole("button", { name: "Unlocked Max", exact: true });
+    await max.waitFor();
+    const hostedInput = hosted.locator("#input");
+    await hosted.waitForFunction(() => document.activeElement?.id === "input" && document.querySelector("#onboard").hidden);
+    const hostedDraft = modelReturn ? "Retained hosted Windows draft, second pass." : "Retained hosted Windows draft, first pass.";
+    await hostedInput.fill(hostedDraft);
+    await max.click();
+    await hosted.locator("#pad.plans h1").waitFor();
+    const back = header.getByRole("button", { name: "Back from plans", exact: true });
+    await back.click();
+    await hosted.locator("#pad.plans").waitFor({ state: "hidden" });
+    assert.equal(await hostedInput.inputValue(), hostedDraft, "Plans Back must preserve Unlocked draft");
+    assert.deepEqual(osWindows(appPid), win, "Opening Plans and returning must keep the native window");
+    if (modelReturn) {
+      await hosted.locator("#model").click();
+      await hosted.getByRole("radio", { name: "Hemmingway-1", exact: true }).click();
+    } else {
+      await exit.click();
+    }
+    await until(() => !childTarget(), "hosted WebView2 child closes");
+    assert.equal(await main.evaluate(() => window.__unlockedQaOriginalView), marker, "Standard WebView2 document must remain the original");
+    assert.equal(await mainInput.inputValue(), draft, "Standard draft must survive Unlocked");
+    assert.deepEqual(osWindows(appPid), win, "Returning to Standard must keep the native window");
+  }
+  const model = await main.evaluate(() => window.__TAURI__.core.invoke("models"));
+  assert.equal(model.pick, "hemmingway-1");
+  assert.equal(mintedHandoffs, 2);
+  assert.equal(usedHandoffs, 2);
+  assert.deepEqual(failedRequests, []);
+  await main.evaluate(() => window.__TAURI__.core.invoke("auth_sign_out"));
+  console.log("WINDOWS_UNLOCKED_EVIDENCE " + JSON.stringify({
+    result: "PASS", version, installerSha256: process.env.HW_WIN_INSTALLER_SHA,
+    installedExeSha256: process.env.HW_WIN_EXE_SHA, generatedWebSha256: process.env.HW_WIN_WEB_SHA,
+    nativeWindows: process.getSystemVersion?.() || require("node:os").release(),
+    browser: "WebView2", originalVisibleWindows: win.length,
+    handoffs: usedHandoffs, model: model.pick,
+    checks: ["native toggle", "native model picker", "isolated hosted app", "Max plans and Back",
+      "explicit Exit Unlocked", "return and select Standard model", "both drafts retained", "same native window"],
+    limits: "Synthetic localhost account and billing, exact public web snapshot, no paid or production model usage.",
+  }));
+}
+
+(async () => {
+  const local = http.createServer(handler);
+  const hosted = https.createServer({
+    pfx: await fs.readFile(process.env.HW_WIN_TEST_PFX), passphrase: "isolated-windows-qa-loopback",
+  }, handler);
+  let app;
+  let browser;
+  try {
+    await listening(local, 48851);
+    await listening(hosted, 48852);
+    app = spawn(process.env.HW_WIN_EXE, [], { stdio: "ignore" });
+    app.on("error", error => console.error("Could not start the installed candidate", error.message));
+    browser = await until(() => chromium.connectOverCDP(debug, { timeout: 2_000 }).catch(() => null), "WebView2 debugging endpoint");
+    await test(browser, app.pid);
+  } finally {
+    if (browser) await browser.close();
+    if (app && app.exitCode === null) app.kill();
+    local.close();
+    hosted.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
