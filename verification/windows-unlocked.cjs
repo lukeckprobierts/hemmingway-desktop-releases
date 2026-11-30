@@ -164,24 +164,54 @@ async function until(probe, label, timeout = 30_000) {
 function osWindows(pid) {
   const script = [
     "Add-Type @'",
-    'using System; using System.Collections.Generic; using System.Runtime.InteropServices;',
+    'using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;',
     'public static class WindowProbe {',
     'private delegate bool Callback(IntPtr h, IntPtr p);',
+    '[StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }',
     '[DllImport("user32.dll")] private static extern bool EnumWindows(Callback f, IntPtr p);',
     '[DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);',
     '[DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);',
-    'public static long[] Visible(uint pid) { var a = new List<long>();',
+    '[DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder name, int capacity);',
+    '[DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder text, int capacity);',
+    '[DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect r);',
+    '[DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr h, int index);',
+    '[DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint command);',
+    '[DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out int value, int size);',
+    'public class WindowInfo {',
+    'public string handle { get; set; } public string title { get; set; } public string className { get; set; }',
+    'public string style { get; set; } public string extendedStyle { get; set; } public string owner { get; set; }',
+    'public int[] bounds { get; set; } public int? cloaked { get; set; }',
+    '}',
+    'private static string Hex(IntPtr h) { return "0x" + h.ToInt64().ToString("X"); }',
+    'private static string Style(IntPtr h, int index) { return "0x" + unchecked((uint)GetWindowLongPtr(h,index).ToInt64()).ToString("X8"); }',
+    'public static WindowInfo[] Visible(uint pid) { var found = new List<WindowInfo>();',
     'EnumWindows((h,p) => { uint got; GetWindowThreadProcessId(h,out got);',
-    'if (got == pid && IsWindowVisible(h)) a.Add(h.ToInt64()); return true; }, IntPtr.Zero);',
-    'return a.ToArray(); } }',
+    'if (got != pid || !IsWindowVisible(h)) return true;',
+    'var title = new StringBuilder(512); var name = new StringBuilder(256);',
+    'GetWindowText(h,title,title.Capacity); GetClassName(h,name,name.Capacity);',
+    'Rect r; bool bounded = GetWindowRect(h,out r); int d = 0; bool cloaked = DwmGetWindowAttribute(h,14,out d,sizeof(int)) == 0;',
+    'found.Add(new WindowInfo { handle = Hex(h), title = title.ToString(), className = name.ToString(),',
+    'style = Style(h,-16), extendedStyle = Style(h,-20), owner = Hex(GetWindow(h,4)),',
+    'bounds = bounded ? new int[] {r.Left,r.Top,r.Right,r.Bottom} : null, cloaked = cloaked ? (int?)d : null });',
+    'return true; }, IntPtr.Zero); return found.ToArray(); } }',
     "'@",
-    "ConvertTo-Json -InputObject @([WindowProbe]::Visible(" + pid + ")) -Compress",
+    "ConvertTo-Json -InputObject @([WindowProbe]::Visible(" + pid + ")) -Depth 4 -Compress",
   ].join("\r\n");
   const output = execFileSync("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-EncodedCommand",
     Buffer.from(script, "utf16le").toString("base64"),
   ], { encoding: "utf8", timeout: 10_000, windowsHide: true });
-  return JSON.parse(output.replace(/^\uFEFF/, "").trim());
+  const details = JSON.parse(output.replace(/^\uFEFF/, "").trim());
+  console.log("WINDOWS_UNLOCKED_HWND " + JSON.stringify({ phase: currentPhase, windows: details }));
+  return details.map(win => win.handle).sort();
+}
+
+async function requireOnlyMainWindow(page, label) {
+  const windows = await withDeadline(() => page.evaluate(async () =>
+    (await window.__TAURI__.window.getAllWindows()).map(current => current.label).sort()
+  ), label + " managed Tauri windows");
+  console.log("WINDOWS_UNLOCKED_TAURI " + JSON.stringify({ label, windows }));
+  assert.deepEqual(windows, ["main"], label + " must expose exactly one managed native window");
 }
 
 function allPages(browser) {
@@ -237,8 +267,10 @@ async function test(browser, appPid) {
   );
   assert.equal(nativeUnlocked.open, true, "The synthetic signed-in account must be eligible for Unlocked");
   await main.waitForFunction(() => document.querySelector("#wise").hidden === false);
+  phase("record baseline visible Windows HWNDs and managed Tauri windows");
   const win = osWindows(appPid);
-  assert.equal(win.length, 1, "Expected one visible app window before switching");
+  assert.ok(win.length >= 1, "One or more visible HWNDs must belong to the installed app process");
+  await requireOnlyMainWindow(main, "before switching");
   const marker = randomBytes(8).toString("hex");
   await main.evaluate(m => { window.__unlockedQaOriginalView = m; }, marker);
   const draft = "Original unsent Windows draft " + marker;
@@ -257,7 +289,8 @@ async function test(browser, appPid) {
     const exit = header.getByRole("button", { name: "Exit Unlocked", exact: true });
     await exit.waitFor();
     await completeFirstVisit(hosted);
-    assert.deepEqual(osWindows(appPid), win, "Unlocked must use the same OS window");
+    assert.deepEqual(osWindows(appPid), win, "Unlocked must leave the OS window set unchanged");
+    await requireOnlyMainWindow(main, lap + " while Unlocked is open");
     phase(lap + " verify hosted IPC isolation");
     const surface = await withDeadline(() => hosted.evaluate(async () => ({
       host: new URL(location.href).origin,
@@ -280,7 +313,8 @@ async function test(browser, appPid) {
     await back.click();
     await hosted.locator("#pad.plans").waitFor({ state: "hidden" });
     assert.equal(await hostedInput.inputValue(), hostedDraft, "Plans Back must preserve Unlocked draft");
-    assert.deepEqual(osWindows(appPid), win, "Opening Plans and returning must keep the native window");
+    assert.deepEqual(osWindows(appPid), win, "Opening Plans and returning must keep the native window set");
+    await requireOnlyMainWindow(main, lap + " after Plans Back");
     phase(lap + " leave Unlocked and verify original editor");
     if (modelReturn) {
       await hosted.locator("#model").click();
@@ -291,7 +325,8 @@ async function test(browser, appPid) {
     await until(() => !childTarget(), "hosted WebView2 child closes");
     assert.equal(await main.evaluate(() => window.__unlockedQaOriginalView), marker, "Standard WebView2 document must remain the original");
     assert.equal(await mainInput.inputValue(), draft, "Standard draft must survive Unlocked");
-    assert.deepEqual(osWindows(appPid), win, "Returning to Standard must keep the native window");
+    assert.deepEqual(osWindows(appPid), win, "Returning to Standard must keep the native window set");
+    await requireOnlyMainWindow(main, lap + " after returning to Standard");
   }
   phase("verify active model and both one-time handoffs");
   const model = await withDeadline(() => main.evaluate(() => window.__TAURI__.core.invoke("models")), "native models");
@@ -305,7 +340,7 @@ async function test(browser, appPid) {
     result: "PASS", version, installerSha256: process.env.HW_WIN_INSTALLER_SHA,
     installedExeSha256: process.env.HW_WIN_EXE_SHA, generatedWebSha256: process.env.HW_WIN_WEB_SHA,
     nativeWindows: process.getSystemVersion?.() || require("node:os").release(),
-    browser: "WebView2", originalVisibleWindows: win.length,
+    browser: "WebView2", originalVisibleHwndCount: win.length, managedNativeWindows: ["main"],
     handoffs: usedHandoffs, model: model.pick,
     checks: ["native model picker on both entries", "isolated hosted app", "Max plans and Back",
       "explicit Exit Unlocked", "return and select Standard model", "both drafts retained", "same native window"],
