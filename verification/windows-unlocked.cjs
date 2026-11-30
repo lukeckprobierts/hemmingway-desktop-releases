@@ -227,8 +227,16 @@ async function test(browser, appPid) {
   phase("wait for original editor to finish booting");
   await main.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
   const mainInput = main.locator("#input");
-  await main.locator("#wise").waitFor({ state: "visible" });
+  const nativeModel = main.locator("#model");
+  await nativeModel.waitFor({ state: "visible" });
   await main.waitForFunction(() => document.activeElement?.id === "input" && document.querySelector("#onboard").hidden);
+  phase("verify native account offers Unlocked");
+  const nativeUnlocked = await withDeadline(
+    () => main.evaluate(() => window.__TAURI__.core.invoke("wise_state")),
+    "native Unlocked eligibility"
+  );
+  assert.equal(nativeUnlocked.open, true, "The synthetic signed-in account must be eligible for Unlocked");
+  await main.waitForFunction(() => document.querySelector("#wise").hidden === false);
   const win = osWindows(appPid);
   assert.equal(win.length, 1, "Expected one visible app window before switching");
   const marker = randomBytes(8).toString("hex");
@@ -238,14 +246,10 @@ async function test(browser, appPid) {
 
   const childTarget = () => allPages(browser).find(page => page.url().startsWith(wise + "/app/"));
   for (const modelReturn of [false, true]) {
-    const lap = modelReturn ? "picker lap" : "toggle lap";
-    phase(lap + " enter Unlocked");
-    if (modelReturn) {
-      await main.locator("#model").click();
-      await main.getByRole("radio", { name: "Hemmingway-Unlocked", exact: true }).click();
-    } else {
-      await main.locator("#wise").click();
-    }
+    const lap = modelReturn ? "model-return lap" : "explicit-exit lap";
+    phase(lap + " enter Unlocked through the native model picker");
+    await nativeModel.click();
+    await main.getByRole("radio", { name: "Hemmingway-Unlocked", exact: true }).click();
     const hosted = await until(childTarget, "real HTTPS hosted WebView2 child");
     phase(lap + " wait for hosted controls and first-use gates");
     hosted.setDefaultTimeout(25_000);
@@ -303,7 +307,7 @@ async function test(browser, appPid) {
     nativeWindows: process.getSystemVersion?.() || require("node:os").release(),
     browser: "WebView2", originalVisibleWindows: win.length,
     handoffs: usedHandoffs, model: model.pick,
-    checks: ["native toggle", "native model picker", "isolated hosted app", "Max plans and Back",
+    checks: ["native model picker on both entries", "isolated hosted app", "Max plans and Back",
       "explicit Exit Unlocked", "return and select Standard model", "both drafts retained", "same native window"],
     limits: "Synthetic localhost account and billing, exact public web snapshot, no paid or production model usage.",
   }));
