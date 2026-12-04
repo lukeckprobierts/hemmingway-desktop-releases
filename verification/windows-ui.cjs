@@ -380,15 +380,18 @@ async function run(browser) {
     getSelection().addRange(range);
     document.dispatchEvent(new Event("pointerup"));
   });
-  await page.locator("#annotation-selection").getByRole("button", { name: "Add comment" }).click();
-  const comment = "Tighten this introduction.";
-  await page.getByLabel("What would you like to change?").fill(comment);
-  await page.getByRole("dialog", { name: "Add a comment" }).getByRole("button", { name: "Add comment" }).click();
-  await page.getByRole("button", { name: "1 annotation", exact: true }).click();
-  await page.getByRole("dialog", { name: "Annotations" }).getByText(comment, { exact: true }).waitFor();
+  await page.locator("#annotation-selection").getByRole("button", { name: "Edit this passage", exact: true }).click();
+  const instruction = "Tighten this introduction.";
+  const editor = page.getByRole("dialog", { name: "Edit this passage", exact: true });
+  assert.equal(await editor.locator("blockquote").innerText(), "The Windows acceptance paragraph can be annotated.");
+  await editor.getByLabel("What should change?", { exact: true }).fill(instruction);
+  await editor.getByRole("button", { name: "Add edit", exact: true }).click();
+  await page.getByRole("button", { name: "1 passage edit", exact: true }).click();
+  const edits = page.getByRole("dialog", { name: "Passage edits", exact: true });
+  await edits.getByText(instruction, { exact: true }).waitFor();
   await page.screenshot({ path: path.join(screenshotDir, "annotation.png") });
-  await page.getByRole("dialog", { name: "Annotations" }).getByRole("button", { name: "Close" }).click();
-  checked("installed WebView2 passage selection, comment, and annotation review");
+  await edits.getByRole("button", { name: "Close", exact: true }).click();
+  checked("installed WebView2 passage selection, edit instruction, and passage edit review");
 
   await page.getByRole("button", { name: "Download .pdf", exact: true }).click();
   const saved = await until(() => page.evaluate(() => window.__acceptanceSavedFile), "Native PDF save did not return a path.");
